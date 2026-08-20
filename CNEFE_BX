@@ -1,0 +1,1952 @@
+"""
+Algoritmo de Processamento para QGIS 3.44+
+
+Gera pontos de uma planilha do Google Sheets usando o Cadastro Nacional de
+Endereços para Fins Estatísticos (CNEFE 2022) do IBGE para Duque de Caxias/RJ.
+
+Saída: um GeoPackage com quatro camadas operacionais de pontos:
+  - perola_remocao
+  - perola_capina_rocada_limpeza_geral
+  - estevao_remocao
+  - estevao_capina_rocada_limpeza_geral
+
+E uma tabela para conferência:
+  - enderecos_nao_encontrados
+
+O arquivo CNEFE é baixado apenas na primeira execução e fica armazenado no
+perfil do QGIS. Quando necessário, o algoritmo utiliza coordenadas existentes
+na planilha, uma consulta online com cache e uma correspondência final com
+similaridade reduzida. Não é necessária chave de API.
+"""
+
+import bisect
+import csv
+import difflib
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import tempfile
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+import zipfile
+
+from qgis.PyQt.QtCore import QVariant
+from qgis.core import (
+    QgsApplication,
+    QgsCoordinateTransform,
+    QgsCoordinateReferenceSystem,
+    QgsFeature,
+    QgsFields,
+    QgsField,
+    QgsGeometry,
+    QgsPointXY,
+    QgsProcessing,
+    QgsProcessingAlgorithm,
+    QgsProcessingContext,
+    QgsProcessingException,
+    QgsProcessingOutputString,
+    QgsProcessingParameterBoolean,
+    QgsProcessingParameterFile,
+    QgsProcessingParameterFileDestination,
+    QgsProcessingParameterNumber,
+    QgsProcessingParameterString,
+    QgsProcessingParameterVectorLayer,
+    QgsProcessingUtils,
+    QgsProject,
+    QgsVectorFileWriter,
+    QgsVectorLayer,
+)
+
+
+URL_PLANILHA_PADRAO = (
+    "https://docs.google.com/spreadsheets/d/e/"
+    "2PACX-1vSeOqaLfESUEEs4lSvrnhdp0nnIZ-y-S6cWvjkmsLa0GpBSYJqV3gP13imVAYvrpXFsUgwn2WSQlF8v/"
+    "pub?output=xlsx"
+)
+
+URL_CNEFE_DUQUE_DE_CAXIAS = (
+    "https://ftp.ibge.gov.br/"
+    "Cadastro_Nacional_de_Enderecos_para_Fins_Estatisticos/"
+    "Censo_Demografico_2022/Arquivos_CNEFE/CSV/Municipio/33_RJ/"
+    "3301702_DUQUE_DE_CAXIAS.zip"
+)
+
+URL_GEOCODIFICADOR_PADRAO = "https://nominatim.openstreetmap.org/search"
+LIMITE_CONSULTAS_ONLINE = 200
+INTERVALO_CONSULTAS_ONLINE = 1.05
+VALIDADE_NEGATIVA_CACHE_DIAS = 30
+
+CAMPOS_PLANILHA = (
+    "Protocolo Interno",
+    "Endereço completo",
+    "Categoria",
+    "Bairro/Sub bairro",
+    "Empresa Responsável",
+    "Data",
+)
+
+CAMPOS_CNEFE_OBRIGATORIOS = (
+    "NOM_TIPO_SEGLOGR",
+    "NOM_TITULO_SEGLOGR",
+    "NOM_SEGLOGR",
+    "NUM_ENDERECO",
+    "LATITUDE",
+    "LONGITUDE",
+    "NV_GEO_COORD",
+)
+
+CAMADAS_OPERACIONAIS = (
+    (
+        "perola_remocao",
+        "PEROLA",
+        frozenset(("REMOCAO",)),
+    ),
+    (
+        "perola_capina_rocada_limpeza_geral",
+        "PEROLA",
+        frozenset(("CAPINA E ROCADA", "LIMPEZA GERAL")),
+    ),
+    (
+        "estevao_remocao",
+        "ESTEVAO",
+        frozenset(("REMOCAO",)),
+    ),
+    (
+        "estevao_capina_rocada_limpeza_geral",
+        "ESTEVAO",
+        frozenset(("CAPINA E ROCADA", "LIMPEZA GERAL")),
+    ),
+)
+
+TIPOS_LOGRADOURO = {
+    "R",
+    "RUA",
+    "AV",
+    "AVENIDA",
+    "EST",
+    "ESTRADA",
+    "TRAV",
+    "TRAVESSA",
+    "TV",
+    "PRACA",
+    "ALAMEDA",
+    "AL",
+    "ROD",
+    "RODOVIA",
+    "BECO",
+    "LARGO",
+    "LADEIRA",
+    "SERVIDAO",
+}
+
+TIPOS_LOGRADOURO_CANONICOS = {
+    "R": "RUA",
+    "RUA": "RUA",
+    "AV": "AVENIDA",
+    "AVENIDA": "AVENIDA",
+    "EST": "ESTRADA",
+    "ESTRADA": "ESTRADA",
+    "TRAV": "TRAVESSA",
+    "TRAVESSA": "TRAVESSA",
+    "TV": "TRAVESSA",
+    "PRACA": "PRACA",
+    "AL": "ALAMEDA",
+    "ALAMEDA": "ALAMEDA",
+    "ROD": "RODOVIA",
+    "RODOVIA": "RODOVIA",
+    "BECO": "BECO",
+    "LARGO": "LARGO",
+    "LADEIRA": "LADEIRA",
+    "SERVIDAO": "SERVIDAO",
+}
+
+ABREVIACOES = {
+    "DR": "DOUTOR",
+    "DRA": "DOUTORA",
+    "PROF": "PROFESSOR",
+    "PROFA": "PROFESSORA",
+    "PRES": "PRESIDENTE",
+    "CEL": "CORONEL",
+    "TEN": "TENENTE",
+    "MAL": "MARECHAL",
+    "DEP": "DEPUTADO",
+    "VER": "VEREADOR",
+    "CAP": "CAPITAO",
+    "ENG": "ENGENHEIRO",
+    "PE": "PADRE",
+    "STA": "SANTA",
+    "STO": "SANTO",
+    "S": "SAO",
+}
+
+
+def normalizar_texto(valor):
+    """Remove acentos, pontuação duplicada e diferenças de maiúsculas."""
+    texto = str(valor or "").strip().upper()
+    texto = unicodedata.normalize("NFD", texto)
+    texto = "".join(caractere for caractere in texto if not unicodedata.combining(caractere))
+    texto = re.sub(r"[^A-Z0-9]+", " ", texto)
+    return re.sub(r"\s+", " ", texto).strip()
+
+
+def normalizar_cabecalho(valor):
+    return normalizar_texto(valor).replace(" ", "_")
+
+
+def normalizar_logradouro(valor):
+    """Normaliza nomes de ruas e remove apenas o tipo inicial do logradouro."""
+    tokens = normalizar_texto(valor).split()
+    if tokens and tokens[0] in TIPOS_LOGRADOURO:
+        tokens = tokens[1:]
+    tokens = [ABREVIACOES.get(token, token) for token in tokens]
+    return " ".join(tokens)
+
+
+def normalizar_tipo_logradouro(valor):
+    tokens = normalizar_texto(valor).split()
+    if not tokens:
+        return ""
+    return TIPOS_LOGRADOURO_CANONICOS.get(tokens[0], "")
+
+
+def extrair_numero(segmento):
+    """Extrai número apenas quando o segmento realmente aparenta ser numeração."""
+    bruto = normalizar_texto(segmento)
+    if not bruto:
+        return "", None
+
+    inicia_com_numero = re.match(r"^\d+[A-Z]?\b", bruto)
+    possui_indicador = re.search(r"\b(?:N|NO|NUM|NUMERO|LOTE|LT)\s*\d+", bruto)
+    if not inicia_com_numero and not possui_indicador:
+        return "", None
+
+    correspondencia = re.search(r"\d+[A-Z]?", bruto)
+    if not correspondencia:
+        return "", None
+
+    numero = correspondencia.group(0).lstrip("0") or "0"
+    parte_numerica = re.match(r"\d+", numero)
+    inteiro = int(parte_numerica.group(0)) if parte_numerica else None
+    return numero, inteiro
+
+
+def normalizar_numero_cnefe(valor):
+    bruto = normalizar_texto(valor)
+    correspondencia = re.search(r"\d+[A-Z]?", bruto)
+    if not correspondencia:
+        return "", None
+    numero = correspondencia.group(0).lstrip("0") or "0"
+    parte_numerica = re.match(r"\d+", numero)
+    inteiro = int(parte_numerica.group(0)) if parte_numerica else None
+    return numero, inteiro
+
+
+def interpretar_endereco(endereco):
+    """Separa rua, número e bairro no padrão usado pela planilha."""
+    texto = str(endereco or "").strip()
+    partes = [parte.strip() for parte in texto.split(",")]
+    rua = partes[0] if partes else ""
+
+    numero = ""
+    numero_inteiro = None
+    indice_bairro = 1
+    if len(partes) > 1:
+        numero, numero_inteiro = extrair_numero(partes[1])
+        if numero:
+            indice_bairro = 2
+
+    bairro = ""
+    if len(partes) > indice_bairro:
+        bairro = partes[indice_bairro]
+        bairro = re.split(r"\s+-\s+DUQUE\s+DE\s+CAXIAS", bairro, flags=re.IGNORECASE)[0]
+        bairro = bairro.strip()
+
+    return {
+        "rua_original": rua,
+        "rua_chave": normalizar_logradouro(rua),
+        "numero": numero,
+        "numero_inteiro": numero_inteiro,
+        "bairro": bairro,
+        "bairro_chave": normalizar_texto(bairro),
+    }
+
+
+def similaridade_texto(a, b):
+    if not a or not b:
+        return 0.0
+    if a == b:
+        return 1.0
+    sequencia = difflib.SequenceMatcher(None, a, b).ratio()
+    tokens_a = set(a.split())
+    tokens_b = set(b.split())
+    uniao = tokens_a | tokens_b
+    jaccard = len(tokens_a & tokens_b) / len(uniao) if uniao else 0.0
+    # A similaridade por sequência funciona melhor para pequenos erros de
+    # digitação; o índice de tokens só deve aumentar a nota quando ajudar.
+    return max(sequencia, 0.60 * sequencia + 0.40 * jaccard)
+
+
+def localizar_campo(camada, nomes_possiveis):
+    """Localiza um campo sem depender de acentos, espaços ou maiúsculas."""
+    campos = {
+        normalizar_cabecalho(campo.name()): campo.name()
+        for campo in camada.fields()
+    }
+    for nome in nomes_possiveis:
+        encontrado = campos.get(normalizar_cabecalho(nome))
+        if encontrado:
+            return encontrado
+    return None
+
+
+def carregar_indice_vias(camada, feedback):
+    """Indexa os trechos lineares da camada municipal pelo nome da via."""
+    campo_nome = localizar_campo(
+        camada,
+        ("Nome", "name", "logradouro", "nome_logradouro", "nm_logradouro"),
+    )
+    if not campo_nome:
+        raise ValueError(
+            "A camada de vias não possui um campo de nome reconhecido. "
+            "O arquivo DC_Vias.gpkg deve conter o campo 'Nome'."
+        )
+
+    campo_bairro = localizar_campo(
+        camada,
+        ("Bairro", "bairro_sub_bairro", "bairro_subbairro", "localidade"),
+    )
+    campo_id = localizar_campo(camada, ("full_id", "osm_id", "id", "fid"))
+
+    indice = {}
+    total = 0
+    for feicao in camada.getFeatures():
+        geometria = feicao.geometry()
+        if geometria is None or geometria.isNull() or geometria.isEmpty():
+            continue
+
+        nome_original = str(feicao[campo_nome] or "").strip()
+        nome_chave = normalizar_logradouro(nome_original)
+        comprimento = geometria.length()
+        if not nome_chave or comprimento <= 0:
+            continue
+
+        bairro = str(feicao[campo_bairro] or "").strip() if campo_bairro else ""
+        identificador = str(feicao[campo_id] or "").strip() if campo_id else str(feicao.id())
+        indice.setdefault(nome_chave, []).append(
+            {
+                "nome": nome_original,
+                "tipo": normalizar_tipo_logradouro(nome_original),
+                "bairro": bairro,
+                "bairro_chave": normalizar_texto(bairro),
+                "id": identificador,
+                "geometria": QgsGeometry(geometria),
+                "comprimento": comprimento,
+            }
+        )
+        total += 1
+
+        if total % 2000 == 0 and feedback.isCanceled():
+            raise QgsProcessingException("Operação cancelada pelo usuário.")
+
+    if not indice:
+        raise ValueError("Nenhum trecho linear com nome foi encontrado na camada de vias.")
+
+    feedback.pushInfo(
+        f"Camada de vias: {total:,} trechos válidos e {len(indice):,} nomes distintos."
+    )
+    return indice
+
+
+def escolher_nome_via(rua_chave, indice_vias, limiar):
+    """Encontra o nome exato ou uma única alternativa suficientemente semelhante."""
+    if rua_chave in indice_vias:
+        return rua_chave, 1.0, "EXATO"
+    if not rua_chave:
+        return None, 0.0, "NAO_ENCONTRADO"
+
+    candidatos = [
+        nome
+        for nome in indice_vias
+        if nome[:1] == rua_chave[:1]
+        and abs(len(nome) - len(rua_chave)) <= max(7, int(len(rua_chave) * 0.42))
+    ]
+    avaliados = sorted(
+        ((similaridade_texto(rua_chave, nome), nome) for nome in candidatos),
+        reverse=True,
+    )
+    melhor_score, melhor_nome = avaliados[0] if avaliados else (0.0, None)
+    segundo_score = avaliados[1][0] if len(avaliados) > 1 else 0.0
+
+    if melhor_nome is None or melhor_score < limiar:
+        return None, melhor_score, "NAO_ENCONTRADO"
+    if segundo_score >= limiar and melhor_score - segundo_score < 0.025:
+        return None, melhor_score, "AMBIGUO"
+    return melhor_nome, melhor_score, "APROXIMADO_NOME"
+
+
+def selecionar_trechos_por_bairro(trechos, bairro_chave):
+    """Prioriza o bairro informado, mas preserva todos os trechos se ele não ajudar."""
+    if not bairro_chave or len(trechos) <= 1:
+        return trechos
+
+    pontuados = [
+        (similaridade_texto(bairro_chave, trecho["bairro_chave"]), trecho)
+        for trecho in trechos
+    ]
+    melhor = max((score for score, _ in pontuados), default=0.0)
+    if melhor < 0.55:
+        return trechos
+    return [trecho for score, trecho in pontuados if melhor - score <= 0.025]
+
+
+def fracao_estavel_via(demanda):
+    """Gera uma posição repetível: o mesmo registro não muda a cada execução."""
+    chave = "|".join(
+        (
+            str(demanda.get("protocolo") or ""),
+            str(demanda.get("linha") or ""),
+            str(demanda.get("rua_chave") or ""),
+        )
+    )
+    inteiro = int.from_bytes(hashlib.sha256(chave.encode("utf-8")).digest()[:8], "big")
+    # Evita exatamente as extremidades dos trechos, onde cruzamentos podem
+    # tornar a leitura visual menos clara.
+    return 0.05 + 0.90 * (inteiro / float((1 << 64) - 1))
+
+
+def resultado_rua_sem_numero(demanda, indice_vias, camada_vias, limiar):
+    """Cria um ponto sobre a via para um endereço que não possui número."""
+    if demanda.get("numero"):
+        return None
+
+    nome_base, score, tipo = escolher_nome_via(
+        demanda.get("rua_chave", ""),
+        indice_vias,
+        limiar,
+    )
+    if not nome_base:
+        return None
+
+    trechos = indice_vias[nome_base]
+    tipo_demanda = normalizar_tipo_logradouro(demanda.get("rua_original", ""))
+    if tipo_demanda:
+        mesmo_tipo = [trecho for trecho in trechos if trecho["tipo"] == tipo_demanda]
+        if mesmo_tipo:
+            trechos = mesmo_tipo
+
+    trechos = selecionar_trechos_por_bairro(
+        trechos,
+        demanda.get("bairro_chave", ""),
+    )
+    comprimento_total = sum(trecho["comprimento"] for trecho in trechos)
+    if comprimento_total <= 0:
+        return None
+
+    alvo = fracao_estavel_via(demanda) * comprimento_total
+    escolhido = trechos[-1]
+    distancia_local = escolhido["comprimento"]
+    acumulado = 0.0
+    for trecho in trechos:
+        fim = acumulado + trecho["comprimento"]
+        if alvo <= fim:
+            escolhido = trecho
+            distancia_local = max(0.0, alvo - acumulado)
+            break
+        acumulado = fim
+
+    geometria_ponto = escolhido["geometria"].interpolate(distancia_local)
+    if geometria_ponto.isNull() or geometria_ponto.isEmpty():
+        geometria_ponto = escolhido["geometria"].centroid()
+    if geometria_ponto.isNull() or geometria_ponto.isEmpty():
+        return None
+
+    ponto = QgsPointXY(geometria_ponto.asPoint())
+    crs_saida = QgsCoordinateReferenceSystem("EPSG:4326")
+    if camada_vias.crs() != crs_saida:
+        transformacao = QgsCoordinateTransform(
+            camada_vias.crs(),
+            crs_saida,
+            QgsProject.instance(),
+        )
+        ponto = transformacao.transform(ponto)
+
+    status = "RUA_SEM_NUMERO"
+    observacao = (
+        "Endereço sem número; ponto distribuído de forma estável diretamente "
+        "sobre a geometria da via municipal."
+    )
+    confianca = 0.90
+    if tipo == "APROXIMADO_NOME":
+        status = "RUA_SEM_NUMERO_NOME_APROXIMADO"
+        confianca = min(0.82, score * 0.82)
+        observacao += " O nome da rua foi associado por similaridade textual."
+
+    candidato = {
+        "rua_original": escolhido["nome"],
+        "numero": "",
+        "localidade": escolhido["bairro"],
+        "latitude": ponto.y(),
+        "longitude": ponto.x(),
+        "nivel_geo": None,
+        "codigo_cnefe": "",
+        "id_fonte": escolhido["id"],
+    }
+    return {
+        "grupo": "aproximado",
+        "status": status,
+        "confianca": confianca,
+        "similaridade_rua": score,
+        "candidato": candidato,
+        "observacao": observacao,
+        "sugestao": escolhido["nome"],
+        "fonte": "DC_Vias",
+    }
+
+
+def detectar_formato_csv(caminho):
+    with open(caminho, "rb") as arquivo:
+        amostra_bytes = arquivo.read(131072)
+
+    codificacao = None
+    amostra = None
+    for tentativa in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+        try:
+            amostra = amostra_bytes.decode(tentativa)
+            codificacao = tentativa
+            break
+        except UnicodeDecodeError:
+            continue
+
+    if codificacao is None:
+        raise ValueError("Não foi possível identificar a codificação do CSV.")
+
+    try:
+        dialeto = csv.Sniffer().sniff(amostra, delimiters=";,|\t")
+        delimitador = dialeto.delimiter
+    except csv.Error:
+        contagens = {separador: amostra.splitlines()[0].count(separador) for separador in ";,|\t"}
+        delimitador = max(contagens, key=contagens.get)
+
+    return codificacao, delimitador
+
+
+def iterar_csv(caminho):
+    codificacao, delimitador = detectar_formato_csv(caminho)
+    with open(caminho, "r", encoding=codificacao, newline="") as arquivo:
+        leitor = csv.DictReader(arquivo, delimiter=delimitador)
+        if not leitor.fieldnames:
+            raise ValueError("O CSV não possui cabeçalho.")
+        mapa = {normalizar_cabecalho(nome): nome for nome in leitor.fieldnames}
+        for linha in leitor:
+            yield linha, mapa
+
+
+def valor_linha(linha, mapa, nome):
+    chave = normalizar_cabecalho(nome)
+    nome_real = mapa.get(chave)
+    return linha.get(nome_real, "") if nome_real else ""
+
+
+def converter_float(valor):
+    texto = str(valor or "").strip().replace(" ", "")
+    if not texto:
+        return None
+    if "," in texto and "." not in texto:
+        texto = texto.replace(",", ".")
+    try:
+        numero = float(texto)
+    except ValueError:
+        return None
+    return numero if math.isfinite(numero) else None
+
+
+def coordenada_valida_duque_de_caxias(latitude, longitude):
+    return (
+        latitude is not None
+        and longitude is not None
+        and math.isfinite(latitude)
+        and math.isfinite(longitude)
+        and -23.05 <= latitude <= -22.30
+        and -43.75 <= longitude <= -42.85
+    )
+
+
+def chave_cache_endereco(demanda):
+    return normalizar_texto(demanda.get("endereco", ""))
+
+
+def construir_url_csv_google(url_planilha, gid):
+    url = str(url_planilha or "").strip()
+    if not url:
+        raise ValueError("Informe o link do Google Sheets ou escolha um CSV local.")
+
+    analisada = urllib.parse.urlparse(url)
+    parametros = urllib.parse.parse_qs(analisada.query, keep_blank_values=True)
+    formato = (parametros.get("format") or parametros.get("output") or [""])[0].lower()
+
+    if formato == "csv" or analisada.path.lower().endswith(".csv"):
+        return url
+
+    # Links publicados usam /spreadsheets/d/e/ID_PUBLICADO/pub. Eles não
+    # aceitam a rota /export usada pelos links comuns de compartilhamento.
+    publicada = re.search(r"/spreadsheets/d/e/([^/]+)", analisada.path)
+    if publicada:
+        identificador = publicada.group(1)
+        parametros_publicados = {"output": "csv"}
+        gid_informado = str(gid or "").strip()
+        gid_do_link = (parametros.get("gid") or [""])[0].strip()
+
+        # Em planilhas publicadas, o GID da primeira aba nem sempre é 0.
+        # Acrescentar gid=0 a um link que não possuía GID pode gerar página
+        # inexistente. Sem GID, o Google exporta a aba publicada padrão.
+        gid_publicado = gid_informado if gid_informado not in ("", "0") else gid_do_link
+        if gid_publicado:
+            parametros_publicados["gid"] = gid_publicado
+            parametros_publicados["single"] = "true"
+        return urllib.parse.urlunparse(
+            (
+                "https",
+                "docs.google.com",
+                f"/spreadsheets/d/e/{identificador}/pub",
+                "",
+                urllib.parse.urlencode(parametros_publicados),
+                "",
+            )
+        )
+
+    correspondencia = re.search(r"/spreadsheets/d/([^/]+)", analisada.path)
+    if not correspondencia:
+        raise ValueError(
+            "O link informado não parece ser um Google Sheets válido. "
+            "Use o link de compartilhamento ou o link publicado da planilha."
+        )
+
+    identificador = correspondencia.group(1)
+    return (
+        f"https://docs.google.com/spreadsheets/d/{identificador}/export"
+        f"?format=csv&gid={urllib.parse.quote(str(gid or '0'))}"
+    )
+
+
+def baixar_arquivo(url, destino, feedback, rotulo):
+    os.makedirs(os.path.dirname(destino), exist_ok=True)
+    temporario = destino + ".part"
+    requisicao = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "QGIS-3.44 Limpeza-Urbana-Duque-de-Caxias",
+            "Accept": "*/*",
+        },
+    )
+
+    try:
+        with urllib.request.urlopen(requisicao, timeout=120) as resposta:
+            total = int(resposta.headers.get("Content-Length") or 0)
+            recebido = 0
+            with open(temporario, "wb") as arquivo:
+                while True:
+                    if feedback.isCanceled():
+                        raise QgsProcessingException("Operação cancelada pelo usuário.")
+                    bloco = resposta.read(1024 * 1024)
+                    if not bloco:
+                        break
+                    arquivo.write(bloco)
+                    recebido += len(bloco)
+                    if total:
+                        feedback.setProgress(min(15, recebido * 15 / total))
+        os.replace(temporario, destino)
+        feedback.pushInfo(f"{rotulo} baixado com sucesso.")
+    except urllib.error.HTTPError as erro:
+        if os.path.exists(temporario):
+            os.remove(temporario)
+        if rotulo == "Planilha do Google":
+            raise ValueError(
+                f"O Google retornou o erro HTTP {erro.code}. Confira se a planilha "
+                "está publicada ou compartilhada como 'Qualquer pessoa com o link'."
+            ) from erro
+        raise
+    except Exception:
+        if os.path.exists(temporario):
+            os.remove(temporario)
+        raise
+
+
+def extrair_csv_cnefe(caminho_zip, destino_csv):
+    if not zipfile.is_zipfile(caminho_zip):
+        raise ValueError("O arquivo do CNEFE baixado não é um ZIP válido.")
+
+    with zipfile.ZipFile(caminho_zip) as compactado:
+        candidatos = [item for item in compactado.infolist() if item.filename.lower().endswith(".csv")]
+        if not candidatos:
+            raise ValueError("O ZIP do CNEFE não contém arquivo CSV.")
+        membro = max(candidatos, key=lambda item: item.file_size)
+        temporario = destino_csv + ".part"
+        with compactado.open(membro) as origem, open(temporario, "wb") as destino:
+            shutil.copyfileobj(origem, destino, length=1024 * 1024)
+        os.replace(temporario, destino_csv)
+    return destino_csv
+
+
+def preparar_cnefe(cnefe_local, forcar_download, feedback):
+    pasta_cache = os.path.join(QgsApplication.qgisSettingsDirPath(), "cnefe_duque_de_caxias")
+    os.makedirs(pasta_cache, exist_ok=True)
+    zip_cache = os.path.join(pasta_cache, "3301702_DUQUE_DE_CAXIAS.zip")
+    csv_cache = os.path.join(pasta_cache, "3301702_DUQUE_DE_CAXIAS.csv")
+
+    if cnefe_local:
+        caminho = os.path.abspath(cnefe_local)
+        if not os.path.exists(caminho):
+            raise ValueError("O arquivo CNEFE selecionado não existe.")
+        if caminho.lower().endswith(".csv"):
+            return caminho
+        return extrair_csv_cnefe(caminho, csv_cache)
+
+    if forcar_download:
+        for caminho in (zip_cache, csv_cache):
+            if os.path.exists(caminho):
+                os.remove(caminho)
+
+    if os.path.exists(csv_cache) and os.path.getsize(csv_cache) > 0:
+        feedback.pushInfo("Usando CNEFE armazenado no perfil do QGIS.")
+        return csv_cache
+
+    if not os.path.exists(zip_cache) or os.path.getsize(zip_cache) == 0:
+        baixar_arquivo(URL_CNEFE_DUQUE_DE_CAXIAS, zip_cache, feedback, "CNEFE do IBGE")
+
+    feedback.pushInfo("Extraindo o CSV do CNEFE...")
+    return extrair_csv_cnefe(zip_cache, csv_cache)
+
+
+def carregar_demandas(caminho_csv):
+    demandas = []
+    mapa_validado = False
+
+    for indice, (linha, mapa) in enumerate(iterar_csv(caminho_csv), start=2):
+        if not mapa_validado:
+            endereco_chave = normalizar_cabecalho("Endereço completo")
+            if endereco_chave not in mapa:
+                raise ValueError('A coluna "Endereço completo" não foi encontrada na planilha.')
+            mapa_validado = True
+
+        endereco = valor_linha(linha, mapa, "Endereço completo")
+        interpretado = interpretar_endereco(endereco)
+        latitude_planilha = converter_float(valor_linha(linha, mapa, "Latitude"))
+        longitude_planilha = converter_float(valor_linha(linha, mapa, "Longitude"))
+        if not coordenada_valida_duque_de_caxias(latitude_planilha, longitude_planilha):
+            latitude_planilha = None
+            longitude_planilha = None
+        demandas.append(
+            {
+                "linha": indice,
+                "protocolo": valor_linha(linha, mapa, "Protocolo Interno"),
+                "endereco": endereco,
+                "categoria": valor_linha(linha, mapa, "Categoria"),
+                "bairro_original": valor_linha(linha, mapa, "Bairro/Sub bairro"),
+                "empresa": valor_linha(linha, mapa, "Empresa Responsável"),
+                "data": valor_linha(linha, mapa, "Data"),
+                "latitude_planilha": latitude_planilha,
+                "longitude_planilha": longitude_planilha,
+                "status_geo_planilha": valor_linha(linha, mapa, "Status geocodificação"),
+                "endereco_encontrado_planilha": valor_linha(linha, mapa, "Endereço encontrado"),
+                "precisao_geo_planilha": valor_linha(linha, mapa, "Precisão geocodificação"),
+                **interpretado,
+            }
+        )
+
+    if not demandas:
+        raise ValueError("A planilha não possui linhas de dados.")
+    return demandas
+
+
+def carregar_cache_online(caminho):
+    if not os.path.exists(caminho):
+        return {"versao": 1, "resultados": {}}
+    try:
+        with open(caminho, "r", encoding="utf-8") as arquivo:
+            dados = json.load(arquivo)
+        if not isinstance(dados, dict) or not isinstance(dados.get("resultados"), dict):
+            raise ValueError("estrutura inválida")
+        return dados
+    except (OSError, ValueError, json.JSONDecodeError):
+        return {"versao": 1, "resultados": {}}
+
+
+def salvar_cache_online(caminho, cache):
+    os.makedirs(os.path.dirname(caminho), exist_ok=True)
+    temporario = caminho + ".part"
+    with open(temporario, "w", encoding="utf-8") as arquivo:
+        json.dump(cache, arquivo, ensure_ascii=False, indent=2, sort_keys=True)
+    os.replace(temporario, caminho)
+
+
+def selecionar_resultado_nominatim(demanda, itens):
+    for item in itens if isinstance(itens, list) else []:
+        latitude = converter_float(item.get("lat"))
+        longitude = converter_float(item.get("lon"))
+        if not coordenada_valida_duque_de_caxias(latitude, longitude):
+            continue
+
+        endereco_osm = item.get("address") or {}
+        texto_municipio = " ".join(
+            str(endereco_osm.get(campo) or "")
+            for campo in ("city", "municipality", "county", "town", "state_district")
+        )
+        texto_resultado = normalizar_texto(
+            f"{item.get('display_name', '')} {texto_municipio}"
+        )
+        if "DUQUE DE CAXIAS" not in texto_resultado:
+            continue
+
+        rua_osm = next(
+            (
+                str(endereco_osm.get(campo) or "").strip()
+                for campo in ("road", "pedestrian", "residential", "path", "footway")
+                if str(endereco_osm.get(campo) or "").strip()
+            ),
+            "",
+        )
+        rua_osm_chave = normalizar_logradouro(rua_osm)
+        similaridade_rua = similaridade_texto(demanda["rua_chave"], rua_osm_chave)
+        numero_osm, numero_osm_inteiro = normalizar_numero_cnefe(
+            endereco_osm.get("house_number", "")
+        )
+
+        if not rua_osm or similaridade_rua < 0.60:
+            continue
+
+        return {
+            "encontrado": True,
+            "timestamp": int(time.time()),
+            "latitude": latitude,
+            "longitude": longitude,
+            "display_name": str(item.get("display_name") or ""),
+            "rua": rua_osm,
+            "numero": numero_osm,
+            "numero_inteiro": numero_osm_inteiro,
+            "localidade": str(
+                endereco_osm.get("suburb")
+                or endereco_osm.get("neighbourhood")
+                or endereco_osm.get("city_district")
+                or ""
+            ),
+            "osm_id": str(item.get("osm_id") or ""),
+            "osm_type": str(item.get("osm_type") or ""),
+            "similaridade_rua": similaridade_rua,
+        }
+    return None
+
+
+def geocodificar_online(demandas, url_geocodificador, feedback):
+    if not demandas:
+        return {}
+    if not re.match(r"^https?://", str(url_geocodificador or "").strip(), re.IGNORECASE):
+        feedback.pushInfo("URL do geocodificador online inválida; etapa online ignorada.")
+        return {}
+
+    pasta_cache = os.path.join(
+        QgsApplication.qgisSettingsDirPath(),
+        "geocodificacao_hibrida_duque_de_caxias",
+    )
+    caminho_cache = os.path.join(pasta_cache, "cache_nominatim.json")
+    cache = carregar_cache_online(caminho_cache)
+    registros_cache = cache["resultados"]
+
+    demandas_unicas = {}
+    for demanda in demandas:
+        chave = chave_cache_endereco(demanda)
+        if chave:
+            demandas_unicas.setdefault(chave, demanda)
+
+    encontrados = {}
+    consultas = 0
+    falhas_consecutivas = 0
+    ultima_consulta = None
+    agora = time.time()
+    validade_negativa = VALIDADE_NEGATIVA_CACHE_DIAS * 24 * 60 * 60
+
+    feedback.pushInfo(
+        f"Fallback online: {len(demandas_unicas):,} endereços únicos para verificar."
+    )
+
+    for posicao, (chave, demanda) in enumerate(demandas_unicas.items(), start=1):
+        if feedback.isCanceled():
+            raise QgsProcessingException("Operação cancelada pelo usuário.")
+
+        armazenado = registros_cache.get(chave)
+        if isinstance(armazenado, dict):
+            if armazenado.get("encontrado"):
+                encontrados[chave] = armazenado
+                continue
+            idade = agora - float(armazenado.get("timestamp") or 0)
+            if idade < validade_negativa:
+                continue
+
+        if consultas >= LIMITE_CONSULTAS_ONLINE:
+            feedback.pushInfo(
+                f"Limite de {LIMITE_CONSULTAS_ONLINE} consultas online atingido; "
+                "os demais endereços seguirão para a similaridade reduzida."
+            )
+            break
+
+        if ultima_consulta is not None:
+            espera = INTERVALO_CONSULTAS_ONLINE - (time.monotonic() - ultima_consulta)
+            if espera > 0:
+                time.sleep(espera)
+
+        parametros = {
+            "q": demanda["endereco"],
+            "format": "jsonv2",
+            "addressdetails": "1",
+            "limit": "3",
+            "countrycodes": "br",
+            "viewbox": "-43.75,-22.30,-42.85,-23.05",
+            "bounded": "1",
+        }
+        url = str(url_geocodificador).strip() + "?" + urllib.parse.urlencode(parametros)
+        requisicao = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "QGIS-Limpeza-Urbana-Duque-de-Caxias/1.0 "
+                    "(+https://www.duquedecaxias.rj.gov.br/)"
+                ),
+                "Accept": "application/json",
+                "Accept-Language": "pt-BR,pt;q=0.9",
+            },
+        )
+
+        consultas += 1
+        ultima_consulta = time.monotonic()
+        try:
+            with urllib.request.urlopen(requisicao, timeout=30) as resposta:
+                itens = json.loads(resposta.read(2 * 1024 * 1024).decode("utf-8"))
+            selecionado = selecionar_resultado_nominatim(demanda, itens)
+            falhas_consecutivas = 0
+        except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as erro:
+            feedback.pushInfo(
+                f"Consulta online indisponível para a linha {demanda['linha']}: {erro}"
+            )
+            falhas_consecutivas += 1
+            if falhas_consecutivas >= 3:
+                feedback.pushInfo(
+                    "Três falhas online consecutivas; continuando com o CNEFE e a "
+                    "similaridade reduzida."
+                )
+                break
+            continue
+
+        if selecionado:
+            registros_cache[chave] = selecionado
+            encontrados[chave] = selecionado
+        else:
+            registros_cache[chave] = {
+                "encontrado": False,
+                "timestamp": int(time.time()),
+            }
+
+        if consultas % 10 == 0:
+            salvar_cache_online(caminho_cache, cache)
+            feedback.pushInfo(
+                f"Fallback online: {consultas:,} consultas; "
+                f"{len(encontrados):,} resultados aproveitados."
+            )
+
+    salvar_cache_online(caminho_cache, cache)
+    feedback.pushInfo(
+        f"Fallback online concluído: {consultas:,} novas consultas; "
+        f"{len(encontrados):,} endereços disponíveis no cache/serviço."
+    )
+    return encontrados
+
+
+def resultado_coordenada_planilha(demanda):
+    status_original = normalizar_texto(demanda.get("status_geo_planilha", ""))
+    confianca = 0.92 if status_original == "OK" else 0.78
+    candidato = {
+        "rua_original": demanda.get("endereco_encontrado_planilha") or demanda["rua_original"],
+        "numero": demanda["numero"],
+        "localidade": demanda["bairro"],
+        "latitude": demanda["latitude_planilha"],
+        "longitude": demanda["longitude_planilha"],
+        "nivel_geo": None,
+        "codigo_cnefe": "",
+        "id_fonte": "",
+    }
+    return {
+        "grupo": "aproximado",
+        "status": "COORDENADA_PLANILHA",
+        "confianca": confianca,
+        "similaridade_rua": 0.0,
+        "candidato": candidato,
+        "observacao": (
+            "CNEFE sem correspondência segura; utilizada a latitude/longitude "
+            "já existente na planilha."
+        ),
+        "sugestao": demanda.get("endereco_encontrado_planilha", ""),
+        "fonte": "COORDENADA_PLANILHA",
+    }
+
+
+def resultado_geocodificador_online(demanda, online):
+    numero_demanda = demanda.get("numero_inteiro")
+    numero_online = online.get("numero_inteiro")
+    numero_exato = (
+        numero_demanda is not None
+        and numero_online is not None
+        and numero_demanda == numero_online
+    )
+    status = (
+        "GEOCODIFICADOR_ONLINE_ENDERECO"
+        if numero_exato
+        else "GEOCODIFICADOR_ONLINE_LOGRADOURO"
+    )
+    confianca = 0.86 if numero_exato else 0.70
+    candidato = {
+        "rua_original": online.get("rua", ""),
+        "numero": online.get("numero", ""),
+        "localidade": online.get("localidade", ""),
+        "latitude": online["latitude"],
+        "longitude": online["longitude"],
+        "nivel_geo": None,
+        "codigo_cnefe": "",
+        "id_fonte": f"{online.get('osm_type', '')}:{online.get('osm_id', '')}".strip(":"),
+    }
+    return {
+        "grupo": "aproximado",
+        "status": status,
+        "confianca": confianca,
+        "similaridade_rua": float(online.get("similaridade_rua") or 0.0),
+        "candidato": candidato,
+        "observacao": (
+            "CNEFE e coordenadas da planilha sem resultado; utilizada busca online "
+            "restrita a Duque de Caxias."
+        ),
+        "sugestao": online.get("display_name", ""),
+        "fonte": "OPENSTREETMAP_NOMINATIM",
+    }
+
+
+def montar_candidato_cnefe(linha, mapa):
+    tipo = valor_linha(linha, mapa, "NOM_TIPO_SEGLOGR")
+    titulo = valor_linha(linha, mapa, "NOM_TITULO_SEGLOGR")
+    nome = valor_linha(linha, mapa, "NOM_SEGLOGR")
+    rua_original = " ".join(parte.strip() for parte in (tipo, titulo, nome) if str(parte).strip())
+    rua_chave = normalizar_logradouro(rua_original)
+    latitude = converter_float(valor_linha(linha, mapa, "LATITUDE"))
+    longitude = converter_float(valor_linha(linha, mapa, "LONGITUDE"))
+
+    if not rua_chave or latitude is None or longitude is None:
+        return None
+    if not coordenada_valida_duque_de_caxias(latitude, longitude):
+        return None
+
+    numero, numero_inteiro = normalizar_numero_cnefe(valor_linha(linha, mapa, "NUM_ENDERECO"))
+    nivel_texto = normalizar_texto(valor_linha(linha, mapa, "NV_GEO_COORD"))
+    try:
+        nivel_geo = int(re.search(r"\d+", nivel_texto).group(0))
+    except (AttributeError, ValueError):
+        nivel_geo = 99
+
+    return {
+        "rua_original": rua_original,
+        "rua_chave": rua_chave,
+        "numero": numero,
+        "numero_inteiro": numero_inteiro,
+        "localidade": valor_linha(linha, mapa, "DSC_LOCALIDADE"),
+        "localidade_chave": normalizar_texto(valor_linha(linha, mapa, "DSC_LOCALIDADE")),
+        "latitude": latitude,
+        "longitude": longitude,
+        "nivel_geo": nivel_geo,
+        "codigo_cnefe": valor_linha(linha, mapa, "COD_UNICO_ENDERECO"),
+        "id_fonte": valor_linha(linha, mapa, "COD_UNICO_ENDERECO"),
+    }
+
+
+def validar_campos_cnefe(mapa):
+    ausentes = [nome for nome in CAMPOS_CNEFE_OBRIGATORIOS if normalizar_cabecalho(nome) not in mapa]
+    if ausentes:
+        raise ValueError("Campos ausentes no CNEFE: " + ", ".join(ausentes))
+
+
+def ler_logradouros_cnefe(caminho_csv, feedback):
+    logradouros = {}
+    mapa_validado = False
+    total = 0
+
+    for linha, mapa in iterar_csv(caminho_csv):
+        if not mapa_validado:
+            validar_campos_cnefe(mapa)
+            mapa_validado = True
+        candidato = montar_candidato_cnefe(linha, mapa)
+        if not candidato:
+            continue
+
+        total += 1
+        chave = candidato["rua_chave"]
+        item = logradouros.setdefault(
+            chave,
+            {
+                "rua_original": candidato["rua_original"],
+                "quantidade": 0,
+                "soma_lat": 0.0,
+                "soma_lon": 0.0,
+                "melhor_nivel": 99,
+            },
+        )
+        item["quantidade"] += 1
+        item["soma_lat"] += candidato["latitude"]
+        item["soma_lon"] += candidato["longitude"]
+        item["melhor_nivel"] = min(item["melhor_nivel"], candidato["nivel_geo"])
+
+        if total % 50000 == 0:
+            feedback.pushInfo(f"Primeira leitura do CNEFE: {total:,} registros válidos.")
+            if feedback.isCanceled():
+                raise QgsProcessingException("Operação cancelada pelo usuário.")
+
+    if not logradouros:
+        raise ValueError("Nenhum endereço válido foi localizado no CNEFE.")
+    return logradouros
+
+
+def corresponder_logradouros(chaves_demandas, logradouros, limiar, feedback):
+    chaves_base = list(logradouros)
+    indice_inicial = {}
+    for chave in chaves_base:
+        inicial = chave[:1]
+        indice_inicial.setdefault(inicial, []).append(chave)
+
+    correspondencias = {}
+    for posicao, chave in enumerate(sorted(chaves_demandas)):
+        if not chave:
+            correspondencias[chave] = {
+                "tipo": "NAO_ENCONTRADO",
+                "base": None,
+                "similaridade": 0.0,
+                "sugestao": "",
+            }
+            continue
+
+        if chave in logradouros:
+            correspondencias[chave] = {
+                "tipo": "EXATO",
+                "base": chave,
+                "similaridade": 1.0,
+                "sugestao": logradouros[chave]["rua_original"],
+            }
+            continue
+
+        candidatos = indice_inicial.get(chave[:1], chaves_base)
+        tamanho = len(chave)
+        candidatos = [
+            item
+            for item in candidatos
+            if abs(len(item) - tamanho) <= max(7, int(tamanho * 0.42))
+        ]
+
+        avaliados = sorted(
+            ((similaridade_texto(chave, item), item) for item in candidatos),
+            reverse=True,
+        )
+        melhor_score, melhor = avaliados[0] if avaliados else (0.0, None)
+        segundo_score = avaliados[1][0] if len(avaliados) > 1 else 0.0
+
+        if melhor is None or melhor_score < limiar:
+            correspondencias[chave] = {
+                "tipo": "NAO_ENCONTRADO",
+                "base": None,
+                "similaridade": melhor_score,
+                "sugestao": logradouros[melhor]["rua_original"] if melhor else "",
+            }
+        elif segundo_score >= limiar and melhor_score - segundo_score < 0.025:
+            correspondencias[chave] = {
+                "tipo": "AMBIGUO",
+                "base": None,
+                "similaridade": melhor_score,
+                "sugestao": " | ".join(logradouros[item]["rua_original"] for _, item in avaliados[:2]),
+            }
+        else:
+            correspondencias[chave] = {
+                "tipo": "APROXIMADO_NOME",
+                "base": melhor,
+                "similaridade": melhor_score,
+                "sugestao": logradouros[melhor]["rua_original"],
+            }
+
+        if posicao and posicao % 500 == 0:
+            feedback.pushInfo(f"Comparação de logradouros: {posicao:,} nomes analisados.")
+            if feedback.isCanceled():
+                raise QgsProcessingException("Operação cancelada pelo usuário.")
+
+    return correspondencias
+
+
+def escolher_melhor_candidato(candidatos, bairro_chave):
+    if not candidatos:
+        return None
+
+    def pontuacao(candidato):
+        sim_localidade = similaridade_texto(bairro_chave, candidato["localidade_chave"])
+        return sim_localidade, -candidato["nivel_geo"]
+
+    return max(candidatos, key=pontuacao)
+
+
+def indexar_numeros_relevantes(caminho_csv, demandas, correspondencias, diferenca_maxima, feedback):
+    numeros_solicitados = {}
+    chaves_exatas = set()
+
+    for demanda in demandas:
+        correspondencia = correspondencias.get(demanda["rua_chave"], {})
+        base = correspondencia.get("base")
+        if not base:
+            continue
+        if demanda["numero"]:
+            chaves_exatas.add((base, demanda["numero"]))
+        if demanda["numero_inteiro"] is not None:
+            numeros_solicitados.setdefault(base, set()).add(demanda["numero_inteiro"])
+
+    numeros_ordenados = {base: sorted(valores) for base, valores in numeros_solicitados.items()}
+    exatos = {}
+    vizinhos = {}
+    total = 0
+    mapa_validado = False
+
+    for linha, mapa in iterar_csv(caminho_csv):
+        if not mapa_validado:
+            validar_campos_cnefe(mapa)
+            mapa_validado = True
+        candidato = montar_candidato_cnefe(linha, mapa)
+        if not candidato:
+            continue
+
+        base = candidato["rua_chave"]
+        if base not in numeros_ordenados and (base, candidato["numero"]) not in chaves_exatas:
+            continue
+
+        total += 1
+        chave_exata = (base, candidato["numero"])
+        if candidato["numero"] and chave_exata in chaves_exatas:
+            lista = exatos.setdefault(chave_exata, [])
+            if len(lista) < 40:
+                lista.append(candidato)
+
+        numero_cnefe = candidato["numero_inteiro"]
+        solicitados = numeros_ordenados.get(base, [])
+        if numero_cnefe is not None and solicitados:
+            inicio = bisect.bisect_left(solicitados, numero_cnefe - diferenca_maxima)
+            fim = bisect.bisect_right(solicitados, numero_cnefe + diferenca_maxima)
+            for solicitado in solicitados[inicio:fim]:
+                diferenca = abs(numero_cnefe - solicitado)
+                chave = (base, solicitado)
+                atual = vizinhos.get(chave)
+                if atual is None or diferenca < atual[0]:
+                    vizinhos[chave] = (diferenca, [candidato])
+                elif diferenca == atual[0] and len(atual[1]) < 40:
+                    atual[1].append(candidato)
+
+        if total and total % 50000 == 0:
+            feedback.pushInfo(f"Segunda leitura do CNEFE: {total:,} candidatos relevantes.")
+            if feedback.isCanceled():
+                raise QgsProcessingException("Operação cancelada pelo usuário.")
+
+    return exatos, vizinhos
+
+
+def classificar_demanda(
+    demanda,
+    correspondencia,
+    logradouros,
+    exatos,
+    vizinhos,
+    diferenca_maxima,
+):
+    base = correspondencia.get("base")
+    score_rua = float(correspondencia.get("similaridade") or 0.0)
+
+    if not base:
+        tipo = correspondencia.get("tipo", "NAO_ENCONTRADO")
+        observacao = "Logradouro não localizado no CNEFE."
+        if tipo == "AMBIGUO":
+            observacao = "Mais de um logradouro semelhante foi localizado."
+        return {
+            "grupo": "nao_encontrado",
+            "status": tipo,
+            "confianca": score_rua,
+            "similaridade_rua": score_rua,
+            "candidato": None,
+            "observacao": observacao,
+            "sugestao": correspondencia.get("sugestao", ""),
+            "fonte": "SEM_COORDENADA",
+        }
+
+    numero = demanda["numero"]
+    numero_inteiro = demanda["numero_inteiro"]
+    candidato = None
+    status = "APROXIMADO_LOGRADOURO"
+    confianca = 0.55 * score_rua
+    observacao = "Número não localizado; usado o ponto médio dos endereços do logradouro."
+
+    if numero:
+        candidato = escolher_melhor_candidato(exatos.get((base, numero), []), demanda["bairro_chave"])
+
+    if candidato:
+        if correspondencia["tipo"] == "EXATO" and candidato["nivel_geo"] <= 2:
+            status = "ENCONTRADO_EXATO"
+            confianca = 1.0
+        elif correspondencia["tipo"] == "EXATO":
+            status = "APROXIMADO_COORDENADA"
+            confianca = 0.90
+        else:
+            status = "APROXIMADO_NOME"
+            confianca = max(0.0, min(0.94, score_rua * 0.94))
+        observacao = "Rua e número localizados no CNEFE."
+    elif numero_inteiro is not None and (base, numero_inteiro) in vizinhos:
+        diferenca, candidatos = vizinhos[(base, numero_inteiro)]
+        candidato = escolher_melhor_candidato(candidatos, demanda["bairro_chave"])
+        status = "APROXIMADO_NUMERO"
+        fator_numero = 1.0 - min(1.0, diferenca / max(1.0, diferenca_maxima * 1.5))
+        confianca = score_rua * (0.62 + 0.28 * fator_numero)
+        observacao = f"Número exato ausente; utilizado o número mais próximo (diferença {diferenca})."
+
+    if candidato is None:
+        resumo = logradouros[base]
+        quantidade = max(1, resumo["quantidade"])
+        candidato = {
+            "rua_original": resumo["rua_original"],
+            "numero": "",
+            "localidade": "",
+            "latitude": resumo["soma_lat"] / quantidade,
+            "longitude": resumo["soma_lon"] / quantidade,
+            "nivel_geo": resumo["melhor_nivel"],
+            "codigo_cnefe": "",
+            "id_fonte": "",
+        }
+        if not numero:
+            status = "APROXIMADO_SEM_NUMERO"
+            confianca = 0.64 * score_rua
+            observacao = "Endereço sem número; usado o ponto médio do logradouro."
+
+    if correspondencia["tipo"] == "APROXIMADO_NOME" and status != "APROXIMADO_NUMERO":
+        if status != "ENCONTRADO_EXATO":
+            status = "APROXIMADO_NOME"
+
+    return {
+        "grupo": "encontrado" if status == "ENCONTRADO_EXATO" else "aproximado",
+        "status": status,
+        "confianca": max(0.0, min(1.0, confianca)),
+        "similaridade_rua": score_rua,
+        "candidato": candidato,
+        "observacao": observacao,
+        "sugestao": correspondencia.get("sugestao", ""),
+        "fonte": "IBGE CNEFE 2022",
+    }
+
+
+def classificar_demanda_baixa_similaridade(
+    demanda,
+    correspondencia,
+    logradouros,
+    exatos,
+    vizinhos,
+    diferenca_maxima,
+):
+    resultado = classificar_demanda(
+        demanda,
+        correspondencia,
+        logradouros,
+        exatos,
+        vizinhos,
+        diferenca_maxima,
+    )
+    if resultado["grupo"] != "nao_encontrado":
+        resultado["status"] = "APROXIMADO_BAIXA_SIMILARIDADE"
+        resultado["confianca"] = min(
+            resultado["confianca"],
+            float(correspondencia.get("similaridade") or 0.0) * 0.72,
+        )
+        resultado["observacao"] += (
+            " Correspondência aceita somente no último recurso, com similaridade "
+            "reduzida; recomenda-se revisão manual."
+        )
+        resultado["fonte"] = "IBGE CNEFE 2022 - BAIXA SIMILARIDADE"
+    return resultado
+
+
+def criar_campos_saida():
+    campos = QgsFields()
+    definicoes = (
+        ("id_linha", QVariant.Int),
+        ("protocolo", QVariant.String),
+        ("endereco", QVariant.String),
+        ("categoria", QVariant.String),
+        ("bairro", QVariant.String),
+        ("empresa", QVariant.String),
+        ("data", QVariant.String),
+        ("status_geo", QVariant.String),
+        ("confianca", QVariant.Double),
+        ("sim_rua", QVariant.Double),
+        ("rua_plan", QVariant.String),
+        ("num_plan", QVariant.String),
+        ("bairro_plan", QVariant.String),
+        ("rua_cnefe", QVariant.String),
+        ("num_cnefe", QVariant.String),
+        ("local_cnefe", QVariant.String),
+        ("nivel_geo", QVariant.Int),
+        ("cod_cnefe", QVariant.String),
+        ("id_fonte", QVariant.String),
+        ("sugestao", QVariant.String),
+        ("observacao", QVariant.String),
+        ("fonte", QVariant.String),
+    )
+    for nome, tipo in definicoes:
+        campos.append(QgsField(nome, tipo))
+    return campos
+
+
+def atributos_saida(demanda, resultado):
+    candidato = resultado.get("candidato") or {}
+    return [
+        demanda["linha"],
+        str(demanda["protocolo"] or ""),
+        demanda["endereco"],
+        demanda["categoria"],
+        demanda["bairro_original"],
+        demanda["empresa"],
+        demanda["data"],
+        resultado["status"],
+        round(resultado["confianca"], 4),
+        round(resultado["similaridade_rua"], 4),
+        demanda["rua_original"],
+        demanda["numero"],
+        demanda["bairro"],
+        candidato.get("rua_original", ""),
+        candidato.get("numero", ""),
+        candidato.get("localidade", ""),
+        candidato.get("nivel_geo", None),
+        candidato.get("codigo_cnefe", ""),
+        candidato.get("id_fonte", ""),
+        resultado.get("sugestao", ""),
+        resultado["observacao"],
+        resultado.get("fonte", ""),
+    ]
+
+
+def nome_camada_operacional(demanda):
+    empresa = normalizar_texto(demanda.get("empresa", ""))
+    categoria = normalizar_texto(demanda.get("categoria", ""))
+    for nome, empresa_esperada, categorias in CAMADAS_OPERACIONAIS:
+        if empresa == empresa_esperada and categoria in categorias:
+            return nome
+    return None
+
+
+def criar_camadas_memoria(demandas, resultados):
+    campos = criar_campos_saida()
+    crs = QgsCoordinateReferenceSystem("EPSG:4326")
+    camadas_pontos = {
+        nome: QgsVectorLayer("Point?crs=EPSG:4326", nome, "memory")
+        for nome, _, _ in CAMADAS_OPERACIONAIS
+    }
+    nao_encontrados = QgsVectorLayer("None", "enderecos_nao_encontrados", "memory")
+
+    for camada in (*camadas_pontos.values(), nao_encontrados):
+        camada.dataProvider().addAttributes(campos)
+        camada.updateFields()
+
+    feicoes_pontos = {nome: [] for nome in camadas_pontos}
+    feicoes_nao_encontradas = []
+
+    for demanda, resultado in zip(demandas, resultados):
+        grupo = resultado["grupo"]
+        if grupo == "nao_encontrado":
+            camada = nao_encontrados
+            nome_camada = None
+        else:
+            nome_camada = nome_camada_operacional(demanda)
+            if not nome_camada:
+                raise QgsProcessingException(
+                    "Não foi possível classificar a linha "
+                    f"{demanda['linha']} nas quatro camadas operacionais: "
+                    f"empresa='{demanda['empresa']}', categoria='{demanda['categoria']}'."
+                )
+            camada = camadas_pontos[nome_camada]
+
+        feicao = QgsFeature(camada.fields())
+        feicao.setAttributes(atributos_saida(demanda, resultado))
+        candidato = resultado.get("candidato")
+        if grupo != "nao_encontrado" and candidato:
+            feicao.setGeometry(
+                QgsGeometry.fromPointXY(
+                    QgsPointXY(candidato["longitude"], candidato["latitude"])
+                )
+            )
+        if grupo == "nao_encontrado":
+            feicoes_nao_encontradas.append(feicao)
+        else:
+            feicoes_pontos[nome_camada].append(feicao)
+
+    for nome, camada in camadas_pontos.items():
+        camada.dataProvider().addFeatures(feicoes_pontos[nome])
+        camada.updateExtents()
+    nao_encontrados.dataProvider().addFeatures(feicoes_nao_encontradas)
+
+    return (
+        [(nome, camadas_pontos[nome]) for nome, _, _ in CAMADAS_OPERACIONAIS],
+        nao_encontrados,
+        crs,
+    )
+
+
+def escrever_geopackage(caminho_saida, camadas, feedback):
+    pasta = os.path.dirname(os.path.abspath(caminho_saida))
+    os.makedirs(pasta, exist_ok=True)
+    temporario = os.path.join(pasta, f".{uuid.uuid4().hex}_geocodificacao.gpkg")
+    contexto_transformacao = QgsProject.instance().transformContext()
+
+    try:
+        for indice, (nome, camada) in enumerate(camadas):
+            opcoes = QgsVectorFileWriter.SaveVectorOptions()
+            opcoes.driverName = "GPKG"
+            opcoes.fileEncoding = "UTF-8"
+            opcoes.layerName = nome
+            opcoes.actionOnExistingFile = (
+                QgsVectorFileWriter.CreateOrOverwriteFile
+                if indice == 0
+                else QgsVectorFileWriter.CreateOrOverwriteLayer
+            )
+            retorno = QgsVectorFileWriter.writeAsVectorFormatV3(
+                camada,
+                temporario,
+                contexto_transformacao,
+                opcoes,
+            )
+            if retorno[0] != QgsVectorFileWriter.NoError:
+                raise QgsProcessingException(
+                    f"Não foi possível gravar a camada {nome}: {retorno[1]}"
+                )
+
+        try:
+            os.replace(temporario, caminho_saida)
+        except PermissionError as erro:
+            raise QgsProcessingException(
+                "Não foi possível substituir o GeoPackage. Feche as camadas antigas "
+                "desse arquivo no QGIS ou escolha outro nome de saída."
+            ) from erro
+        feedback.pushInfo(f"GeoPackage criado: {caminho_saida}")
+    finally:
+        if os.path.exists(temporario):
+            os.remove(temporario)
+
+
+class AtualizarPontosCnefe(QgsProcessingAlgorithm):
+    FONTE_PLANILHA = "FONTE_PLANILHA"
+    GID = "GID"
+    CSV_LOCAL = "CSV_LOCAL"
+    CNEFE_LOCAL = "CNEFE_LOCAL"
+    VIAS = "VIAS"
+    FORCAR_CNEFE = "FORCAR_CNEFE"
+    USAR_COORD_PLANILHA = "USAR_COORD_PLANILHA"
+    USAR_ONLINE = "USAR_ONLINE"
+    URL_GEOCODIFICADOR = "URL_GEOCODIFICADOR"
+    LIMIAR = "LIMIAR"
+    LIMIAR_BAIXO = "LIMIAR_BAIXO"
+    DIF_NUMERO = "DIF_NUMERO"
+    GPKG = "GPKG"
+    RESUMO = "RESUMO"
+
+    def initAlgorithm(self, config=None):
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.FONTE_PLANILHA,
+                "Link do Google Sheets",
+                defaultValue=URL_PLANILHA_PADRAO,
+                multiLine=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.GID,
+                "GID da aba Consolidado",
+                defaultValue="0",
+                multiLine=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFile(
+                self.CSV_LOCAL,
+                "CSV local da planilha (opcional; tem prioridade sobre o link)",
+                behavior=QgsProcessingParameterFile.File,
+                extension="csv",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFile(
+                self.CNEFE_LOCAL,
+                "CNEFE local ZIP ou CSV (opcional)",
+                behavior=QgsProcessingParameterFile.File,
+                fileFilter="CNEFE (*.zip *.csv)",
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterVectorLayer(
+                self.VIAS,
+                "Camada de vias para endereços sem número (opcional)",
+                types=[QgsProcessing.TypeVectorLine],
+                optional=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.FORCAR_CNEFE,
+                "Baixar novamente a base CNEFE",
+                defaultValue=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.USAR_COORD_PLANILHA,
+                "Usar latitude/longitude existentes na planilha quando o CNEFE falhar",
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterBoolean(
+                self.USAR_ONLINE,
+                "Consultar geocodificador online para endereços ainda sem ponto",
+                defaultValue=True,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterString(
+                self.URL_GEOCODIFICADOR,
+                "URL do geocodificador online",
+                defaultValue=URL_GEOCODIFICADOR_PADRAO,
+                multiLine=False,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.LIMIAR,
+                "Similaridade mínima para nomes de ruas",
+                type=QgsProcessingParameterNumber.Double,
+                minValue=0.75,
+                maxValue=1.0,
+                defaultValue=0.90,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.LIMIAR_BAIXO,
+                "Similaridade mínima de último recurso",
+                type=QgsProcessingParameterNumber.Double,
+                minValue=0.60,
+                maxValue=0.89,
+                defaultValue=0.80,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterNumber(
+                self.DIF_NUMERO,
+                "Diferença máxima para aproximar o número",
+                type=QgsProcessingParameterNumber.Integer,
+                minValue=0,
+                maxValue=500,
+                defaultValue=50,
+            )
+        )
+        self.addParameter(
+            QgsProcessingParameterFileDestination(
+                self.GPKG,
+                "GeoPackage de saída",
+                fileFilter="GeoPackage (*.gpkg)",
+            )
+        )
+        self.addOutput(QgsProcessingOutputString(self.RESUMO, "Resumo da execução"))
+
+    def processAlgorithm(self, parameters, context, feedback):
+        url_planilha = self.parameterAsString(parameters, self.FONTE_PLANILHA, context)
+        gid = self.parameterAsString(parameters, self.GID, context) or "0"
+        csv_local = self.parameterAsFile(parameters, self.CSV_LOCAL, context)
+        cnefe_local = self.parameterAsFile(parameters, self.CNEFE_LOCAL, context)
+        camada_vias = self.parameterAsVectorLayer(parameters, self.VIAS, context)
+        forcar_cnefe = self.parameterAsBoolean(parameters, self.FORCAR_CNEFE, context)
+        usar_coord_planilha = self.parameterAsBoolean(
+            parameters, self.USAR_COORD_PLANILHA, context
+        )
+        usar_online = self.parameterAsBoolean(parameters, self.USAR_ONLINE, context)
+        url_geocodificador = self.parameterAsString(
+            parameters, self.URL_GEOCODIFICADOR, context
+        )
+        limiar = self.parameterAsDouble(parameters, self.LIMIAR, context)
+        limiar_baixo = self.parameterAsDouble(parameters, self.LIMIAR_BAIXO, context)
+        diferenca_numero = self.parameterAsInt(parameters, self.DIF_NUMERO, context)
+        caminho_saida = self.parameterAsFileOutput(parameters, self.GPKG, context)
+
+        if limiar_baixo >= limiar:
+            raise QgsProcessingException(
+                "A similaridade de último recurso precisa ser menor que a "
+                "similaridade principal."
+            )
+
+        if not caminho_saida or caminho_saida == QgsProcessing.TEMPORARY_OUTPUT:
+            caminho_saida = os.path.join(
+                QgsProcessingUtils.tempFolder(),
+                f"pontos_cnefe_{uuid.uuid4().hex}.gpkg",
+            )
+        if not caminho_saida.lower().endswith(".gpkg"):
+            caminho_saida += ".gpkg"
+
+        csv_temporario = None
+        try:
+            if csv_local:
+                caminho_planilha = csv_local
+                feedback.pushInfo("Usando o CSV local selecionado.")
+            else:
+                url_csv = construir_url_csv_google(url_planilha, gid)
+                descritor, csv_temporario = tempfile.mkstemp(prefix="planilha_qgis_", suffix=".csv")
+                os.close(descritor)
+                os.remove(csv_temporario)
+                baixar_arquivo(url_csv, csv_temporario, feedback, "Planilha do Google")
+                caminho_planilha = csv_temporario
+
+            feedback.pushInfo("Lendo as demandas da planilha...")
+            demandas = carregar_demandas(caminho_planilha)
+            feedback.pushInfo(f"Demandas carregadas: {len(demandas):,}")
+
+            resultados_vias = {}
+            if camada_vias is not None:
+                feedback.pushInfo("Indexando a camada de vias para endereços sem número...")
+                indice_vias = carregar_indice_vias(camada_vias, feedback)
+                for demanda in demandas:
+                    resultado_via = resultado_rua_sem_numero(
+                        demanda,
+                        indice_vias,
+                        camada_vias,
+                        limiar,
+                    )
+                    if resultado_via:
+                        resultados_vias[demanda["linha"]] = resultado_via
+                feedback.pushInfo(
+                    "Endereços sem número posicionados sobre as vias: "
+                    f"{len(resultados_vias):,}"
+                )
+
+            caminho_cnefe = preparar_cnefe(cnefe_local, forcar_cnefe, feedback)
+            feedback.pushInfo("Indexando os nomes dos logradouros do CNEFE...")
+            logradouros = ler_logradouros_cnefe(caminho_cnefe, feedback)
+            feedback.pushInfo(f"Logradouros distintos no CNEFE: {len(logradouros):,}")
+
+            chaves_demandas = {demanda["rua_chave"] for demanda in demandas}
+            correspondencias_estritas = corresponder_logradouros(
+                chaves_demandas,
+                logradouros,
+                limiar,
+                feedback,
+            )
+
+            demandas_sem_correspondencia_estrita = [
+                demanda
+                for demanda in demandas
+                if demanda["linha"] not in resultados_vias
+                and not correspondencias_estritas[demanda["rua_chave"]].get("base")
+            ]
+            demandas_para_online = [
+                demanda
+                for demanda in demandas_sem_correspondencia_estrita
+                if not (
+                    usar_coord_planilha
+                    and demanda["latitude_planilha"] is not None
+                    and demanda["longitude_planilha"] is not None
+                )
+            ]
+
+            resultados_online = (
+                geocodificar_online(demandas_para_online, url_geocodificador, feedback)
+                if usar_online
+                else {}
+            )
+
+            demandas_para_baixa_similaridade = [
+                demanda
+                for demanda in demandas_para_online
+                if chave_cache_endereco(demanda) not in resultados_online
+            ]
+            chaves_baixa_similaridade = {
+                demanda["rua_chave"]
+                for demanda in demandas_para_baixa_similaridade
+            }
+            correspondencias_baixas = (
+                corresponder_logradouros(
+                    chaves_baixa_similaridade,
+                    logradouros,
+                    limiar_baixo,
+                    feedback,
+                )
+                if chaves_baixa_similaridade
+                else {}
+            )
+
+            correspondencias_numeros = {}
+            for chave in chaves_demandas:
+                estrita = correspondencias_estritas[chave]
+                baixa = correspondencias_baixas.get(chave)
+                correspondencias_numeros[chave] = (
+                    estrita
+                    if estrita.get("base")
+                    else baixa
+                    if baixa and baixa.get("base")
+                    else estrita
+                )
+
+            feedback.pushInfo("Indexando somente os números necessários...")
+            exatos, vizinhos = indexar_numeros_relevantes(
+                caminho_cnefe,
+                demandas,
+                correspondencias_numeros,
+                diferenca_numero,
+                feedback,
+            )
+
+            resultados = []
+            for demanda in demandas:
+                estrita = correspondencias_estritas[demanda["rua_chave"]]
+                if demanda["linha"] in resultados_vias:
+                    resultado = resultados_vias[demanda["linha"]]
+                elif estrita.get("base"):
+                    resultado = classificar_demanda(
+                        demanda,
+                        estrita,
+                        logradouros,
+                        exatos,
+                        vizinhos,
+                        diferenca_numero,
+                    )
+                elif (
+                    usar_coord_planilha
+                    and demanda["latitude_planilha"] is not None
+                    and demanda["longitude_planilha"] is not None
+                ):
+                    resultado = resultado_coordenada_planilha(demanda)
+                elif chave_cache_endereco(demanda) in resultados_online:
+                    resultado = resultado_geocodificador_online(
+                        demanda,
+                        resultados_online[chave_cache_endereco(demanda)],
+                    )
+                else:
+                    baixa = correspondencias_baixas.get(demanda["rua_chave"], estrita)
+                    if baixa.get("base"):
+                        resultado = classificar_demanda_baixa_similaridade(
+                            demanda,
+                            baixa,
+                            logradouros,
+                            exatos,
+                            vizinhos,
+                            diferenca_numero,
+                        )
+                    else:
+                        resultado = classificar_demanda(
+                            demanda,
+                            baixa,
+                            logradouros,
+                            exatos,
+                            vizinhos,
+                            diferenca_numero,
+                        )
+                resultados.append(resultado)
+
+            contagem = {"encontrado": 0, "aproximado": 0, "nao_encontrado": 0}
+            contagem_fontes = {}
+            for resultado in resultados:
+                contagem[resultado["grupo"]] += 1
+                fonte = resultado.get("fonte", "")
+                contagem_fontes[fonte] = contagem_fontes.get(fonte, 0) + 1
+            feedback.pushInfo(
+                "Fontes utilizadas: "
+                + " | ".join(
+                    f"{fonte or 'SEM_FONTE'}: {quantidade:,}"
+                    for fonte, quantidade in sorted(contagem_fontes.items())
+                )
+            )
+
+            camadas_pontos, nao_encontrados, _ = criar_camadas_memoria(
+                demandas,
+                resultados,
+            )
+            camadas_saida = [
+                *camadas_pontos,
+                ("enderecos_nao_encontrados", nao_encontrados),
+            ]
+            escrever_geopackage(
+                caminho_saida,
+                camadas_saida,
+                feedback,
+            )
+
+            for nome, _ in camadas_saida:
+                uri = f"{caminho_saida}|layername={nome}"
+                detalhes = QgsProcessingContext.LayerDetails(nome, context.project(), nome)
+                context.addLayerToLoadOnCompletion(uri, detalhes)
+
+            contagem_camadas = {
+                nome: camada.featureCount()
+                for nome, camada in camadas_pontos
+            }
+            resumo = (
+                f"Pérola/Remoção: {contagem_camadas['perola_remocao']:,} | "
+                "Pérola/Capina+Limpeza: "
+                f"{contagem_camadas['perola_capina_rocada_limpeza_geral']:,} | "
+                f"Estêvão/Remoção: {contagem_camadas['estevao_remocao']:,} | "
+                "Estêvão/Capina+Limpeza: "
+                f"{contagem_camadas['estevao_capina_rocada_limpeza_geral']:,} | "
+                f"Não encontrados: {contagem['nao_encontrado']:,}"
+            )
+            feedback.pushInfo(resumo)
+            feedback.setProgress(100)
+            return {self.GPKG: caminho_saida, self.RESUMO: resumo}
+
+        except QgsProcessingException:
+            raise
+        except Exception as erro:
+            raise QgsProcessingException(str(erro)) from erro
+        finally:
+            if csv_temporario and os.path.exists(csv_temporario):
+                os.remove(csv_temporario)
+
+    def name(self):
+        return "atualizar_pontos_cnefe"
+
+    def displayName(self):
+        return "Atualizar pontos da planilha com CNEFE"
+
+    def group(self):
+        return "Limpeza Urbana"
+
+    def groupId(self):
+        return "limpeza_urbana"
+
+    def shortHelpString(self):
+        return (
+            "Lê a aba Consolidado do Google Sheets e localiza os endereços na base "
+            "CNEFE 2022 do IBGE para Duque de Caxias. O CNEFE é baixado somente na "
+            "primeira execução. A planilha precisa estar compartilhada para qualquer "
+            "pessoa com o link. O resultado é um GeoPackage com quatro camadas de "
+            "pontos: Pérola/Remoção, Pérola/Capina e Roçada + Limpeza Geral, "
+            "Estêvão/Remoção e Estêvão/Capina e Roçada + Limpeza Geral. Endereços "
+            "não localizados ficam em uma tabela separada para conferência. A ordem "
+            "de busca é: CNEFE com similaridade principal, coordenadas existentes na "
+            "planilha, geocodificador online com cache e CNEFE com similaridade de "
+            "último recurso. Quando uma camada linear de vias é informada, endereços "
+            "sem número são distribuídos de forma estável diretamente sobre a rua."
+        )
+
+    def createInstance(self):
+        return AtualizarPontosCnefe()
